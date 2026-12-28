@@ -9,7 +9,7 @@ use super::concatenator::AvPacketAutoFree;
 use super::encoder::{Encoder, EncoderOutput};
 use super::frame_export::{EncoderInput, RgbaFrameConverter, VideoEncoderInfo, VideoFrame};
 use super::renderer_error::{RenderEncodingError, RenderEncodingResult};
-use super::scheduler::FrameClaim;
+use super::scheduler::{FrameClaim, FrameScheduler};
 use crate::RenderOptions;
 
 struct Segment {
@@ -37,6 +37,29 @@ impl Segment {
 }
 
 type SegmentSlot = Arc<Mutex<Option<Segment>>>;
+
+/// Report segment completions independently of the order in which frames are drawn.
+struct SegmentProgress<'a> {
+    logger: &'a dyn FFramesLogger,
+    total: usize,
+    completed: Mutex<usize>,
+}
+
+impl SegmentProgress<'_> {
+    fn completed(&self) {
+        // Serialize callbacks so concurrent encoders cannot report a stale count.
+        if let Ok(mut completed) = self.completed.lock() {
+            *completed += 1;
+            self.logger.log_segment(*completed, self.total);
+        }
+    }
+}
+
+impl Drop for SegmentProgress<'_> {
+    fn drop(&mut self) {
+        self.logger.finish_segment_encoding();
+    }
+}
 
 /// The hardware encoders of a render that are open at once.
 ///
@@ -119,6 +142,7 @@ pub struct SegmentWriter<'a, 'o, 'm> {
     finished: Mutex<Vec<(usize, PathBuf)>>,
     encoders: Mutex<Encoders>,
     encoder_released: Condvar,
+    progress: Option<SegmentProgress<'a>>,
 }
 
 impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
@@ -144,11 +168,25 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
             finished: Mutex::new(Vec::new()),
             encoders: Mutex::new(Encoders::default()),
             encoder_released: Condvar::new(),
+            progress: None,
         };
         writer.is_hardware_encoder = writer
             .encoder_info()
             .is_ok_and(|encoder| encoder.is_hardware());
         writer
+    }
+
+    /// Start both indicators before the pipeline launches its workers.
+    #[must_use]
+    pub fn with_segment_progress(mut self, scheduler: &FrameScheduler) -> Self {
+        let total = scheduler.segment_count();
+        self.progress = Some(SegmentProgress {
+            logger: self.logger.as_ref(),
+            total,
+            completed: Mutex::default(),
+        });
+        self.logger.log_segment(0, total);
+        self
     }
 
     /// Opens the encoders for the frames a backend negotiated, see [`Self::encoder_info`].
@@ -365,14 +403,15 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
         }
 
         if segment.end == Some(segment.next_frame) {
-            let segment = guard.take().unwrap();
+            let mut segment = guard.take().unwrap();
             unsafe {
                 segment
                     .encoder
                     .flush_stream(&segment.encoder.video_stream)?;
             }
-            // dropping the encoder writes the trailer
+            segment.encoder.write_trailer()?;
             drop(segment);
+            drop(guard);
 
             self.open.lock().unwrap().remove(&claim.segment);
             self.finished
@@ -384,6 +423,12 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
             if encoders.sessions.remove(&claim.segment).is_some() {
                 encoders.finished();
                 self.encoder_released.notify_all();
+            }
+            drop(encoders);
+
+            // Never call a user logger while holding a segment or device lock.
+            if let Some(progress) = &self.progress {
+                progress.completed();
             }
         }
 
